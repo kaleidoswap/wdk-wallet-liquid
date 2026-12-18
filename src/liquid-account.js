@@ -260,6 +260,138 @@ function scriptIndexUpdate (scriptBytes) {
   ])
 }
 
+// LWK 0.19 has no setters for the external input's sequence or the
+// transaction locktime. Work only on PSETv2 strings already parsed by LWK.
+// Preserve the opaque entries (including proofs) and all output maps.
+function psetReader (text) {
+  const data = Uint8Array.from(atob(text), ch => ch.charCodeAt(0))
+  let offset = 0
+  function take (count) {
+    if (count > data.length - offset) throw new Error('Truncated Liquid PSET')
+    const result = data.subarray(offset, offset + count)
+    offset += count
+    return result
+  }
+  function field () {
+    const n = take(1)[0]
+    if (n < 253) return take(n)
+    if (n === 255) throw new Error('Oversized Liquid PSET field')
+    const b = take(n === 253 ? 2 : 4)
+    const view = new DataView(b.buffer, b.byteOffset, b.byteLength)
+    return take(n === 253 ? view.getUint16(0, true) : view.getUint32(0, true))
+  }
+  function map () {
+    const entries = []
+    for (;;) {
+      const start = offset
+      const key = field()
+      if (key.length === 0) return entries
+      const value = field()
+      entries.push({ key, value, raw: data.subarray(start, offset) })
+    }
+  }
+  const magic = take(5)
+  if (!magic.every((v, i) => v === [0x70, 0x73, 0x65, 0x74, 0xff][i])) {
+    throw new Error('Expected a Liquid PSET')
+  }
+  return { magic, map, rest: () => data.subarray(offset) }
+}
+
+function sameBytes (a, b) {
+  return a.length === b.length && a.every((v, i) => v === b[i])
+}
+
+function psetField (entries, type) {
+  return entries.find(({ key }) => key.length === 1 && key[0] === type)
+}
+
+function writePset (reader, maps) {
+  const parts = [reader.magic]
+  for (const map of maps) {
+    for (const field of map) parts.push(field.raw)
+    parts.push(Uint8Array.of(0))
+  }
+  const bytes = concatBytes([...parts, reader.rest()])
+  let binary = ''
+  for (let i = 0; i < bytes.length; i += 8192) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 8192))
+  }
+  return btoa(binary)
+}
+
+// Bind the rebuilt transaction to the caller's locktime and sequence BEFORE
+// signing the fee inputs. Never import arbitrary scripts or signatures.
+function prepareSwapInput (lwk, template, built, index) {
+  const original = psetReader(template.toString())
+  const global = original.map()
+  const swap = original.map()
+  const source = psetReader(built.toString())
+  const header = source.map()
+  const inputs = built.inputs().map(() => source.map())
+  const external = inputs[index]
+  for (const key of [0x0e, 0x0f, 0x01]) {
+    const supplied = psetField(swap, key)
+    const actual = psetField(external, key)
+    if (!actual || (supplied && !sameBytes(actual.value, supplied.value))) {
+      throw new Error('LiquidAccount.fundLiquidPset: swap prevout mismatch')
+    }
+  }
+  const locktime = psetField(global, 0x03)
+  const sequence = psetField(swap, 0x10)
+  if (locktime && (locktime.value.length !== 4 || (locktime.value.some(Boolean) && !sequence))) {
+    throw new Error('LiquidAccount.fundLiquidPset: invalid swap locktime')
+  }
+  if (sequence && (sequence.value.length !== 4 || sequence.value.some(Boolean))) {
+    throw new Error('LiquidAccount.fundLiquidPset: expected a zero swap sequence')
+  }
+  if (external.some(({ key }) => [0x02, 0x07, 0x08, 0x13, 0x14].includes(key[0]))) {
+    throw new Error('LiquidAccount.fundLiquidPset: unexpected signature on the swap input')
+  }
+  const globals = header.filter(field => field !== psetField(header, 0x03))
+  if (locktime) globals.push(locktime)
+  if (sequence) {
+    inputs[index] = external.filter(field => field !== psetField(external, 0x10))
+    inputs[index].push(sequence)
+  }
+  return new lwk.Pset(writePset(source, [globals, ...inputs]))
+}
+
+// LWK repeats the asset and value on explicit external inputs. The SDK
+// requires only the authoritative witness UTXO there. Drop redundant
+// metadata only after checking equality. No transaction bytes change.
+function encodeFundedSwap (lwk, finalized, index) {
+  const source = psetReader(finalized.toString())
+  const header = source.map()
+  const inputs = finalized.inputs().map(() => source.map())
+  for (const [i, map] of inputs.entries()) {
+    const witness = psetField(map, 0x08)
+    if (i !== index && !witness?.value.length) {
+      throw new Error('LiquidAccount.fundLiquidPset: missing wallet input witness')
+    }
+    if (i === index && (witness || psetField(map, 0x07))) {
+      throw new Error('LiquidAccount.fundLiquidPset: swap input was finalized')
+    }
+  }
+  const prev = psetField(inputs[index], 0x01).value
+  if (prev.length < 43 || prev[0] !== 1 || prev[33] !== 1) {
+    throw new Error('LiquidAccount.fundLiquidPset: expected an explicit swap prevout')
+  }
+  const prefix = Uint8Array.of(0xfc, 4, 0x70, 0x73, 0x65, 0x74)
+  inputs[index] = inputs[index].filter(({ key, value }) => {
+    if (key.length !== 7 || !sameBytes(key.subarray(0, 6), prefix)) return true
+    if (key[6] !== 0x11 && key[6] !== 0x13) return true
+    const expected = key[6] === 0x11 ? prev.slice(34, 42).reverse() : prev.subarray(1, 33)
+    if (!sameBytes(value, expected)) throw new Error('LiquidAccount.fundLiquidPset: inconsistent explicit prevout')
+    return false
+  })
+  const encoded = writePset(source, [header, ...inputs])
+  const parsed = new lwk.Pset(encoded)
+  if (parsed.extractTx().toString() !== finalized.extractTx().toString()) {
+    throw new Error('LiquidAccount.fundLiquidPset: transaction changed after signing')
+  }
+  return encoded
+}
+
 /**
  * WDK-compatible account that wraps an in-process LWK (Liquid Wallet Kit)
  * watch-only `Wollet` plus a software `Signer` derived from a BIP-39 mnemonic.
@@ -1013,7 +1145,12 @@ export class LiquidAccount {
       if (fee > maxFee) {
         throw new Error(`LiquidAccount.fundLiquidPset: the network fee ${fee} sat exceeds the ${maxFee} sat cap`)
       }
-      const signed = this._signer.sign(built)
+      const externalIndex = built.inputs().findIndex(
+        (input) => input.previousTxid().toString() === swapTxid && input.previousVout() === swapVout
+      )
+      if (externalIndex < 0) throw new Error('LiquidAccount.fundLiquidPset: missing swap input')
+      const prepared = prepareSwapInput(lwk, template, built, externalIndex)
+      const signed = this._signer.sign(prepared)
 
       const outputs = signed.outputs()
       const payoutIndexes = outputs
@@ -1094,7 +1231,11 @@ export class LiquidAccount {
       if (secrets.assetId !== swapAssetId || BigInt(secrets.value) !== amount) {
         throw new Error('LiquidAccount.fundLiquidPset: the payout does not carry the whole swap amount')
       }
-      return { pset: signed.toString(), paymentOutputSecrets: { ...secrets, value: String(secrets.value) } }
+      const finalized = this._wollet.finalize(signed)
+      return {
+        pset: encodeFundedSwap(lwk, finalized, swapIndex),
+        paymentOutputSecrets: { ...secrets, value: String(secrets.value) }
+      }
     })
   }
 
