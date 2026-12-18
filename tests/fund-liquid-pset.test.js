@@ -10,10 +10,19 @@ const SWAP_TXID = 'aa'.repeat(32)
 const PAYOUT_SCRIPT = 'payout-script'
 const wrap = (value) => ({ toString: () => value })
 
+// Minimal encoded maps for the adapter's mocked PSET. Real signatures and
+// confidential outputs are covered by fund-liquid-pset-confidential.test.js.
+const magic = '70736574ff00'
+const external = '010e20' + 'aa'.repeat(32) + '010f0401000000' + '01012c01' + '11'.repeat(32) + '01' + '00'.repeat(9) + '00'
+const templateMaps = Buffer.from(magic + external + '0110040000000000', 'hex').toString('base64')
+const builtMaps = Buffer.from(magic + external + '0000', 'hex').toString('base64')
+const finalMaps = Buffer.from(magic + external + '01100400000000000108010100', 'hex').toString('base64')
+
 function fakeLwk () {
   return {
     Pset: class {
       constructor (b64) { this.b64 = b64 }
+      extractTx () { return wrap('final') }
       toString () { return this.b64 }
     },
     Script: { empty: () => wrap('') },
@@ -53,10 +62,11 @@ async function setup ({ fee = 120n, builtOutputs, owned = [], signedSwap = 0 } =
       txBuilder: () => ({
         addExternalUtxos (utxos) { captured.utxos = utxos; return this },
         addInputRangeproofs (flag) { captured.rangeproofs = flag; return this },
-        finish: () => ({ toString: () => 'built', ...built, inputs: () => built.inputs, outputs: () => built.outputs })
+        finish: () => ({ toString: () => builtMaps, ...built, inputs: () => built.inputs, outputs: () => built.outputs })
       })
     },
     _wollet: {
+      finalize: () => new fake.Pset(finalMaps),
       utxos: () => owned,
       psetDetails: () => ({
         balance: () => ({ fee: () => fee }),
@@ -65,10 +75,10 @@ async function setup ({ fee = 120n, builtOutputs, owned = [], signedSwap = 0 } =
     },
     _signer: { sign: () => new fake.Pset('signed') }
   })
-  fake.Pset.prototype.inputs = function () { return this.b64 === 'template' ? template.inputs : built.inputs }
-  fake.Pset.prototype.outputs = function () { return this.b64 === 'template' ? template.outputs : built.outputs }
+  fake.Pset.prototype.inputs = function () { return this.b64 === templateMaps ? template.inputs : built.inputs }
+  fake.Pset.prototype.outputs = function () { return this.b64 === templateMaps ? template.outputs : built.outputs }
   const request = {
-    pset: 'template',
+    pset: templateMaps,
     swapInputIndex: 0,
     paymentOutputIndex: 0,
     policyAssetId: POLICY,
@@ -85,7 +95,7 @@ describe('LiquidAccount.fundLiquidPset', () => {
   test('rebuilds around the swap input and returns explicit payout secrets', async () => {
     const { account, request, captured, manager } = await setup()
     const funded = await account.fundLiquidPset(request)
-    expect(funded.pset).toBe('signed')
+    expect(funded.pset).toBe(finalMaps)
     expect(funded.paymentOutputSecrets).toEqual({
       assetId: USDT,
       value: '1000',

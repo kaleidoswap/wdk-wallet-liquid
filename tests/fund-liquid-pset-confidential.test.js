@@ -85,16 +85,18 @@ function psetPair (type, keyRest, value) {
   ])
 }
 
-function templatePset ({ txid, script, amount, assetDisplay }) {
+function templatePset ({ txid, script, amount, assetDisplay, locktime, sequence }) {
   const body = Buffer.concat([
     Buffer.from('70736574ff', 'hex'),
     psetPair(0x02, Buffer.alloc(0), u32le(2)),
+    psetPair(0x03, Buffer.alloc(0), u32le(locktime)),
     psetPair(0x04, Buffer.alloc(0), Buffer.from([1])),
     psetPair(0x05, Buffer.alloc(0), Buffer.from([1])),
     psetPair(0xfb, Buffer.alloc(0), u32le(2)),
     Buffer.from([0]),
     psetPair(0x0e, Buffer.alloc(0), reverseHex(txid)),
     psetPair(0x0f, Buffer.alloc(0), u32le(0)),
+    psetPair(0x10, Buffer.alloc(0), u32le(sequence)),
     Buffer.from([0]),
     psetPair(0x03, Buffer.alloc(0), u64le(amount)),
     psetPair(0x04, Buffer.alloc(0), script),
@@ -140,12 +142,14 @@ async function fundedAccount () {
   return { manager, account, policy }
 }
 
-function claimRequest ({ account, outputAddress, script, assetDisplay = SWAP_ASSET, amount = SWAP_AMOUNT }) {
+function claimRequest ({ account, outputAddress, script, assetDisplay = SWAP_ASSET, amount = SWAP_AMOUNT, locktime = 0, sequence = 0 }) {
   const lockupHex = explicitTx({ assetDisplay, value: amount, script })
   const lockup = lwk.Transaction.fromString(lockupHex)
   return {
     pset: templatePset({
       txid: lockup.txid().toString(),
+      locktime,
+      sequence,
       script,
       amount,
       assetDisplay
@@ -162,6 +166,74 @@ function claimRequest ({ account, outputAddress, script, assetDisplay = SWAP_ASS
 }
 
 describe('confidential payout unblinding', () => {
+  test.each([0, 2754020])('preserves sequence zero and locktime %i and finalizes only fee inputs', async (locktime) => {
+    const { manager, account } = await fundedAccount()
+    const address = receiveAddress(account._wollet, HIGH_INDEX)
+    const request = claimRequest({
+      account,
+      outputAddress: address.toString(),
+      script: Buffer.from(address.scriptPubkey().bytes()),
+      locktime
+    })
+    const funded = await account.fundLiquidPset(request)
+    const parsed = new lwk.Pset(funded.pset)
+    const tx = parsed.extractTx()
+    const raw = Buffer.from(tx.bytes())
+    const count = parsed.inputs().length
+    const index = parsed.inputs().findIndex(input => input.previousTxid().toString() === lwk.Transaction.fromString(request.lockupTxHex).txid().toString())
+    // Version + witness flag + input count, then txid, vout, empty scriptSig and sequence.
+    expect(raw[5]).toBe(count)
+    expect(raw.readUInt32LE(6 + index * 41 + 37)).toBe(0)
+    expect(index).toBeGreaterThanOrEqual(0)
+    expect(count).toBeGreaterThan(1)
+    // Inspect keys within their own PSETv2 maps. A matching byte pattern
+    // inside an unrelated output proof or signature proves nothing.
+    const bytes = Buffer.from(funded.pset, 'base64')
+    let cursor = 5
+    function field () {
+      let size = bytes.readUInt8(cursor++)
+      if (size === 253) {
+        size = bytes.readUInt16LE(cursor)
+        cursor += 2
+      } else if (size >= 254) throw new Error('unexpected fixture field length')
+      cursor += size
+      return bytes.subarray(cursor - size, cursor)
+    }
+    function readMap () {
+      const pairs = new Map()
+      for (;;) {
+        const key = field().toString('hex')
+        if (!key) return pairs
+        pairs.set(key, field())
+      }
+    }
+    expect(readMap().get('03')).toEqual(u32le(locktime))
+    for (let i = 0; i < count; ++i) {
+      const input = readMap()
+      if (i === index) {
+        expect(input.get('10')).toEqual(u32le(0))
+        expect(input.has('08')).toBe(false)
+        expect(input.has('fc047073657411')).toBe(false)
+        expect(input.has('fc047073657413')).toBe(false)
+      } else {
+        expect(input.get('08')?.length).toBeGreaterThan(1)
+      }
+    }
+    manager.dispose()
+  })
+
+  test('refuses an unexpected swap sequence', async () => {
+    const { manager, account } = await fundedAccount()
+    const address = receiveAddress(account._wollet, HIGH_INDEX)
+    await expect(account.fundLiquidPset(claimRequest({
+      account,
+      outputAddress: address.toString(),
+      script: Buffer.from(address.scriptPubkey().bytes()),
+      sequence: 17
+    }))).rejects.toThrow(/zero swap sequence/)
+    manager.dispose()
+  })
+
   test('a fresh wollet does not see its own confidential output at a high index', async () => {
     const { manager, account } = await fundedAccount()
     const network = account._network
